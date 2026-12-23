@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-circuit`: Pure-Rattle Circuit Breaker, Bulkhead Isolator & Adaptive EWMA Timeout.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Stateful `CircuitBreaker` (`Closed` -> `Open` -> `HalfOpen` -> `Closed`) with consecutive-failure
+//!   and half-open probe success thresholds
+//! - `Bulkhead` concurrency isolator tracking in-flight permits and overload rejections
+//! - `AdaptiveTimeout` EWMA mean + deviation timeout controller (RFC 6298 style).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CircuitState {
+    Closed,
+    Open { opened_at_ms: u64 },
+    HalfOpen { probes_ok: u32 },
+}
+
+/// Deterministic fault-isolation circuit breaker for upstream provider calls.
+#[derive(Clone, Debug)]
+pub struct CircuitBreaker {
+    state: CircuitState,
+    consecutive_failures: u32,
+    failure_threshold: u32,
+    half_open_success_threshold: u32,
+    open_timeout_ms: u64,
+    total_trips: u64,
+}
+
+impl CircuitBreaker {
+    pub fn new(failure_threshold: u32, half_open_success_threshold: u32, open_timeout_ms: u64) -> CircuitBreaker {
+        CircuitBreaker {
+            state: CircuitState::Closed,
+            consecutive_failures: 0,
+            failure_threshold: failure_threshold.max(1),
+            half_open_success_threshold: half_open_success_threshold.max(1),
+            open_timeout_ms: open_timeout_ms.max(1),
+            total_trips: 0,
+        }
+    }
+
+    pub fn state(&self) -> CircuitState {
+        self.state
+    }
+
+    pub fn total_trips(&self) -> u64 {
+        self.total_trips
+    }
+
+    /// Checks whether a request is allowed at `now_ms`, transitioning `Open -> HalfOpen` on cooldown expiry.
+    pub fn allow_request(&mut self, now_ms: u64) -> bool {
+        match self.state {
+            CircuitState::Closed => true,
+            CircuitState::HalfOpen { .. } => true,
+            CircuitState::Open { opened_at_ms } => {
+                if now_ms.saturating_sub(opened_at_ms) >= self.open_timeout_ms {
+                    self.state = CircuitState::HalfOpen { probes_ok: 0 };
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        match self.state {
+            CircuitState::Closed => {}
+            CircuitState::HalfOpen { probes_ok } => {
+                let next = probes_ok + 1;
+                if next >= self.half_open_success_threshold {
+                    self.state = CircuitState::Closed;
+                } else {
+                    self.state = CircuitState::HalfOpen { probes_ok: next };
+                }
+            }
+            CircuitState::Open { .. } => {
+                self.state = CircuitState::Closed;
+            }
+        }
+    }
+
+    pub fn record_failure(&mut self, now_ms: u64) {
+        match self.state {
+            CircuitState::Closed => {
+                self.consecutive_failures += 1;
+                if self.consecutive_failures >= self.failure_threshold {
+                    self.state = CircuitState::Open { opened_at_ms: now_ms };
+                    self.total_trips += 1;
+                }
+            }
+            CircuitState::HalfOpen { .. } => {
+                self.consecutive_failures = self.failure_threshold;
+                self.state = CircuitState::Open { opened_at_ms: now_ms };
+                self.total_trips += 1;
+            }
+            CircuitState::Open { .. } => {}
+        }
+    }
+}
+
+/// Concurrency bulkhead limiting simultaneous in-flight executions per seller or pool.
+#[derive(Clone, Debug)]
+pub struct Bulkhead {
+    max_concurrent: usize,
+    in_flight: usize,
+    rejected: u64,
+}
+
+impl Bulkhead {
+    pub fn new(max_concurrent: usize) -> Bulkhead {
+        Bulkhead {
+            max_concurrent,
+            in_flight: 0,
+            rejected: 0,
+        }
+    }
+
+    pub fn try_acquire(&mut self) -> bool {
+        if self.in_flight < self.max_concurrent {
+            self.in_flight += 1;
+            true
+        } else {
+            self.rejected += 1;
+            false
+        }
+    }
+
+    pub fn release(&mut self) -> bool {
+        if self.in_flight > 0 {
+            self.in_flight -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    pub fn available(&self) -> usize {
+        self.max_concurrent - self.in_flight
+    }
+
+    pub fn rejected_count(&self) -> u64 {
+        self.rejected
+    }
+}
+
+/// RFC 6298-style EWMA mean + 4*dev adaptive request timeout estimator.
+#[derive(Clone, Debug)]
+pub struct AdaptiveTimeout {
+    srtt_ms: f64,
+    rttvar_ms: f64,
+    initialized: bool,
+    min_ms: u64,
+    max_ms: u64,
+}
+
+impl AdaptiveTimeout {
+    pub fn new(initial_ms: u64, min_ms: u64, max_ms: u64) -> AdaptiveTimeout {
+        let lo = min_ms.max(1);
+        let hi = max_ms.max(lo);
+        AdaptiveTimeout {
+            srtt_ms: initial_ms.clamp(lo, hi) as f64,
+            rttvar_ms: (initial_ms.clamp(lo, hi) as f64) * 0.25,
+            initialized: false,
+            min_ms: lo,
+            max_ms: hi,
+        }
+    }
+
+    pub fn observe_ms(&mut self, sample_ms: f64) {
+        let s = sample_ms.max(0.0);
+        if !self.initialized {
+            self.srtt_ms = s;
+            self.rttvar_ms = s * 0.5;
+            self.initialized = true;
+        } else {
+            let diff = (self.srtt_ms - s).abs();
+            self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * diff;
+            self.srtt_ms = 0.875 * self.srtt_ms + 0.125 * s;
+        }
+    }
+
+    pub fn current_timeout_ms(&self) -> u64 {
+        let rto = (self.srtt_ms + 4.0 * self.rttvar_ms).round() as u64;
+        rto.clamp(self.min_ms, self.max_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circuit_breaker_lifecycle_bulkhead_and_adaptive_timeout() {
+        let mut cb = CircuitBreaker::new(3, 2, 5_000);
+        assert!(cb.allow_request(100));
+        cb.record_failure(100);
+        cb.record_failure(200);
+        assert_eq!(cb.state(), CircuitState::Closed);
+        cb.record_failure(300);
+        assert_eq!(cb.state(), CircuitState::Open { opened_at_ms: 300 });
+        assert_eq!(cb.total_trips(), 1);
+        assert!(!cb.allow_request(4_000));
+
+        // Cooldown expires -> HalfOpen -> 2 successes close circuit
+        assert!(cb.allow_request(5_300));
+        assert_eq!(cb.state(), CircuitState::HalfOpen { probes_ok: 0 });
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitState::HalfOpen { probes_ok: 1 });
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed);
+
+        // Bulkhead concurrency cap
+        let mut bh = Bulkhead::new(2);
+        assert!(bh.try_acquire());
+        assert!(bh.try_acquire());
+        assert!(!bh.try_acquire());
+        assert_eq!(bh.rejected_count(), 1);
+        assert_eq!(bh.in_flight(), 2);
+        assert!(bh.release());
+        assert_eq!(bh.available(), 1);
+
+        // Adaptive EWMA timeout
+        let mut at = AdaptiveTimeout::new(1000, 100, 10_000);
+        for _ in 0..10 {
+            at.observe_ms(120.0);
+        }
+        let rto = at.current_timeout_ms();
+        assert!(rto >= 120 && rto <= 300);
+    }
+}
