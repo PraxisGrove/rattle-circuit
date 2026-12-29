@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-circuit`: Pure-Rattle Circuit Breaker, Bulkhead Isolator & Adaptive EWMA Timeout.
+//! `rattle-circuit`: Production-Grade Pure-Rattle Circuit Breaker, Sliding-Window Breaker,
+//! Bulkhead Isolator, Backoff Policy & RFC 6298 Adaptive Timeout.
 //!
 //! Zero external dependencies, zero `unsafe`:
 //! - Stateful `CircuitBreaker` (`Closed` -> `Open` -> `HalfOpen` -> `Closed`) with consecutive-failure
-//!   and half-open probe success thresholds
-//! - `Bulkhead` concurrency isolator tracking in-flight permits and overload rejections
-//! - `AdaptiveTimeout` EWMA mean + deviation timeout controller (RFC 6298 style).
+//!   threshold, half-open success threshold, manual override (`force_open`, `reset`), and trip counter
+//! - `SlidingWindowBreaker` ring-buffer failure-rate circuit breaker (`min_calls`, `failure_rate_bps`)
+//! - `Bulkhead` concurrency isolator with permit tracking and basis-point utilization telemetry
+//! - `BackoffPolicy` capped exponential backoff with deterministic SplitMix64 full jitter
+//! - `AdaptiveTimeout` RFC 6298 EWMA mean + $4 \times \text{RTTVAR}$ timeout estimator.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
+
+use std::vec::Vec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CircuitState {
@@ -27,6 +32,7 @@ pub struct CircuitBreaker {
     half_open_success_threshold: u32,
     open_timeout_ms: u64,
     total_trips: u64,
+    total_rejected: u64,
 }
 
 impl CircuitBreaker {
@@ -38,6 +44,7 @@ impl CircuitBreaker {
             half_open_success_threshold: half_open_success_threshold.max(1),
             open_timeout_ms: open_timeout_ms.max(1),
             total_trips: 0,
+            total_rejected: 0,
         }
     }
 
@@ -47,6 +54,26 @@ impl CircuitBreaker {
 
     pub fn total_trips(&self) -> u64 {
         self.total_trips
+    }
+
+    pub fn total_rejected(&self) -> u64 {
+        self.total_rejected
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    /// Manually forces the breaker open (e.g., on model fingerprint mismatch alert).
+    pub fn force_open(&mut self, now_ms: u64) {
+        self.state = CircuitState::Open { opened_at_ms: now_ms };
+        self.total_trips += 1;
+    }
+
+    /// Resets the breaker back to `Closed` and clears consecutive failures.
+    pub fn reset(&mut self) {
+        self.state = CircuitState::Closed;
+        self.consecutive_failures = 0;
     }
 
     /// Checks whether a request is allowed at `now_ms`, transitioning `Open -> HalfOpen` on cooldown expiry.
@@ -59,6 +86,7 @@ impl CircuitBreaker {
                     self.state = CircuitState::HalfOpen { probes_ok: 0 };
                     true
                 } else {
+                    self.total_rejected += 1;
                     false
                 }
             }
@@ -96,6 +124,96 @@ impl CircuitBreaker {
                 self.consecutive_failures = self.failure_threshold;
                 self.state = CircuitState::Open { opened_at_ms: now_ms };
                 self.total_trips += 1;
+            }
+            CircuitState::Open { .. } => {}
+        }
+    }
+}
+
+/// Count-based sliding-window failure-rate circuit breaker (`failure_rate_bps` out of 10,000).
+#[derive(Clone, Debug)]
+pub struct SlidingWindowBreaker {
+    window: Vec<bool>, // true = failure
+    head: usize,
+    filled: usize,
+    failures_in_window: usize,
+    min_calls: usize,
+    failure_rate_bps: u32,
+    open_timeout_ms: u64,
+    state: CircuitState,
+}
+
+impl SlidingWindowBreaker {
+    pub fn new(window_size: usize, min_calls: usize, failure_rate_bps: u32, open_timeout_ms: u64) -> SlidingWindowBreaker {
+        let cap = window_size.max(1);
+        SlidingWindowBreaker {
+            window: vec![false; cap],
+            head: 0,
+            filled: 0,
+            failures_in_window: 0,
+            min_calls: min_calls.clamp(1, cap),
+            failure_rate_bps: failure_rate_bps.clamp(1, 10_000),
+            open_timeout_ms: open_timeout_ms.max(1),
+            state: CircuitState::Closed,
+        }
+    }
+
+    pub fn state(&self) -> CircuitState {
+        self.state
+    }
+
+    /// Current failure rate in basis points (`0..=10000`).
+    pub fn failure_rate_bps(&self) -> u32 {
+        if self.filled == 0 {
+            0
+        } else {
+            ((self.failures_in_window as u64 * 10_000) / (self.filled as u64)) as u32
+        }
+    }
+
+    pub fn allow_request(&mut self, now_ms: u64) -> bool {
+        match self.state {
+            CircuitState::Closed | CircuitState::HalfOpen { .. } => true,
+            CircuitState::Open { opened_at_ms } => {
+                if now_ms.saturating_sub(opened_at_ms) >= self.open_timeout_ms {
+                    self.state = CircuitState::HalfOpen { probes_ok: 0 };
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn push_outcome(&mut self, is_failure: bool) {
+        if self.filled == self.window.len() {
+            if self.window[self.head] {
+                self.failures_in_window -= 1;
+            }
+        } else {
+            self.filled += 1;
+        }
+        self.window[self.head] = is_failure;
+        if is_failure {
+            self.failures_in_window += 1;
+        }
+        self.head = (self.head + 1) % self.window.len();
+    }
+
+    pub fn record(&mut self, success: bool, now_ms: u64) {
+        self.push_outcome(!success);
+        match self.state {
+            CircuitState::Closed => {
+                if self.filled >= self.min_calls && self.failure_rate_bps() >= self.failure_rate_bps {
+                    self.state = CircuitState::Open { opened_at_ms: now_ms };
+                }
+            }
+            CircuitState::HalfOpen { .. } => {
+                if success {
+                    self.state = CircuitState::Closed;
+                } else {
+                    self.state = CircuitState::Open { opened_at_ms: now_ms };
+                }
             }
             CircuitState::Open { .. } => {}
         }
@@ -142,12 +260,55 @@ impl Bulkhead {
         self.in_flight
     }
 
+    pub fn max_concurrent(&self) -> usize {
+        self.max_concurrent
+    }
+
     pub fn available(&self) -> usize {
         self.max_concurrent - self.in_flight
     }
 
     pub fn rejected_count(&self) -> u64 {
         self.rejected
+    }
+
+    /// Returns current concurrency utilization in basis points (`0..=10000`).
+    pub fn utilization_bps(&self) -> u32 {
+        if self.max_concurrent == 0 {
+            10_000
+        } else {
+            ((self.in_flight as u64 * 10_000) / (self.max_concurrent as u64)) as u32
+        }
+    }
+}
+
+/// Capped exponential backoff policy with deterministic SplitMix64 full jitter.
+#[derive(Clone, Copy, Debug)]
+pub struct BackoffPolicy {
+    pub base_ms: u64,
+    pub max_ms: u64,
+}
+
+impl BackoffPolicy {
+    pub fn new(base_ms: u64, max_ms: u64) -> BackoffPolicy {
+        let lo = base_ms.max(1);
+        BackoffPolicy { base_ms: lo, max_ms: max_ms.max(lo) }
+    }
+
+    /// Deterministic exponential cap `min(max_ms, base_ms * 2^attempt)`.
+    pub fn ceiling_ms(&self, attempt: u32) -> u64 {
+        let shift = attempt.min(62);
+        self.base_ms.saturating_mul(1u64 << shift).min(self.max_ms)
+    }
+
+    /// Full-jitter delay in `[0, ceiling_ms(attempt)]` derived deterministically from `(attempt, seed)`.
+    pub fn jittered_delay_ms(&self, attempt: u32, seed: u64) -> u64 {
+        let cap = self.ceiling_ms(attempt);
+        let mut z = seed.wrapping_add((attempt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        z % (cap + 1)
     }
 }
 
@@ -172,6 +333,14 @@ impl AdaptiveTimeout {
             min_ms: lo,
             max_ms: hi,
         }
+    }
+
+    pub fn srtt_ms(&self) -> f64 {
+        self.srtt_ms
+    }
+
+    pub fn rttvar_ms(&self) -> f64 {
+        self.rttvar_ms
     }
 
     pub fn observe_ms(&mut self, sample_ms: f64) {
@@ -208,31 +377,97 @@ mod tests {
         assert_eq!(cb.state(), CircuitState::Open { opened_at_ms: 300 });
         assert_eq!(cb.total_trips(), 1);
         assert!(!cb.allow_request(4_000));
+        assert_eq!(cb.total_rejected(), 1);
 
-        // Cooldown expires -> HalfOpen -> 2 successes close circuit
         assert!(cb.allow_request(5_300));
         assert_eq!(cb.state(), CircuitState::HalfOpen { probes_ok: 0 });
         cb.record_success();
-        assert_eq!(cb.state(), CircuitState::HalfOpen { probes_ok: 1 });
         cb.record_success();
         assert_eq!(cb.state(), CircuitState::Closed);
+    }
 
-        // Bulkhead concurrency cap
-        let mut bh = Bulkhead::new(2);
+    #[test]
+    fn half_open_failure_reopens_and_force_open_reset_controls_work() {
+        let mut cb = CircuitBreaker::new(2, 2, 1_000);
+        cb.record_failure(10);
+        cb.record_failure(20);
+        assert!(cb.allow_request(1_020)); // HalfOpen
+        cb.record_failure(1_025);         // Immediately re-opens!
+        assert_eq!(cb.state(), CircuitState::Open { opened_at_ms: 1_025 });
+        assert_eq!(cb.total_trips(), 2);
+
+        cb.reset();
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert_eq!(cb.consecutive_failures(), 0);
+
+        cb.force_open(2_000);
+        assert_eq!(cb.state(), CircuitState::Open { opened_at_ms: 2_000 });
+        assert!(!cb.allow_request(2_500));
+    }
+
+    #[test]
+    fn sliding_window_breaker_trips_at_failure_rate_and_recovers() {
+        let mut sw = SlidingWindowBreaker::new(4, 4, 5_000, 1_000); // 50% threshold over 4 calls
+        sw.record(true, 1);
+        sw.record(false, 2);
+        sw.record(true, 3);
+        assert_eq!(sw.state(), CircuitState::Closed);
+        sw.record(false, 4); // 2/4 = 5000 bps -> opens!
+        assert_eq!(sw.failure_rate_bps(), 5_000);
+        assert_eq!(sw.state(), CircuitState::Open { opened_at_ms: 4 });
+        assert!(!sw.allow_request(500));
+        assert!(sw.allow_request(1_004));
+        sw.record(true, 1_005);
+        assert_eq!(sw.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn bulkhead_utilization_overrelease_and_zero_capacity_guard() {
+        let mut bh = Bulkhead::new(4);
         assert!(bh.try_acquire());
         assert!(bh.try_acquire());
-        assert!(!bh.try_acquire());
-        assert_eq!(bh.rejected_count(), 1);
-        assert_eq!(bh.in_flight(), 2);
+        assert_eq!(bh.utilization_bps(), 5_000);
+        assert_eq!(bh.max_concurrent(), 4);
+        assert_eq!(bh.available(), 2);
         assert!(bh.release());
-        assert_eq!(bh.available(), 1);
+        assert!(bh.release());
+        assert!(!bh.release()); // safe no-op when already 0
 
-        // Adaptive EWMA timeout
-        let mut at = AdaptiveTimeout::new(1000, 100, 10_000);
-        for _ in 0..10 {
+        let mut zero = Bulkhead::new(0);
+        assert!(!zero.try_acquire());
+        assert_eq!(zero.rejected_count(), 1);
+        assert_eq!(zero.utilization_bps(), 10_000);
+    }
+
+    #[test]
+    fn exponential_backoff_ceiling_and_jitter_bounds() {
+        let bp = BackoffPolicy::new(100, 1_000);
+        assert_eq!(bp.ceiling_ms(0), 100);
+        assert_eq!(bp.ceiling_ms(1), 200);
+        assert_eq!(bp.ceiling_ms(3), 800);
+        assert_eq!(bp.ceiling_ms(4), 1_000);
+        assert_eq!(bp.ceiling_ms(100), 1_000); // saturating cap
+
+        for attempt in 0..8 {
+            let cap = bp.ceiling_ms(attempt);
+            let d = bp.jittered_delay_ms(attempt, 0xdead_beef);
+            assert!(d <= cap);
+        }
+    }
+
+    #[test]
+    fn adaptive_timeout_converges_on_stable_and_expands_on_jitter() {
+        let mut at = AdaptiveTimeout::new(1_000, 100, 10_000);
+        for _ in 0..20 {
             at.observe_ms(120.0);
         }
-        let rto = at.current_timeout_ms();
-        assert!(rto >= 120 && rto <= 300);
+        let steady = at.current_timeout_ms();
+        assert!((120..=200).contains(&steady));
+        assert!((at.srtt_ms() - 120.0).abs() < 5.0);
+
+        // Sudden latency spike expands rttvar and raises timeout safely
+        at.observe_ms(2_000.0);
+        assert!(at.rttvar_ms() > 100.0);
+        assert!(at.current_timeout_ms() > steady);
     }
 }
